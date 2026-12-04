@@ -16,6 +16,8 @@ source "${MAIN_DIR}/lib/config.sh"
 source "${MAIN_DIR}/lib/runtime.sh"
 # shellcheck source=lib/detection.sh
 source "${MAIN_DIR}/lib/detection.sh"
+# shellcheck source=lib/dependencies.sh
+source "${MAIN_DIR}/lib/dependencies.sh"
 
 PID_DIR="${MAIN_DIR}/logs/pids"
 LOCK_FILE="${MAIN_DIR}/logs/.mcserver.lock"
@@ -212,8 +214,16 @@ start_all_services() {
   load_mcserver_config || return 1
 
   if ! command -v screen &>/dev/null; then
-    log_error "GNU Screen ('screen') is required to run managed background sessions."
-    return 1
+    if command -v apt-get &>/dev/null && [[ "${AUTO_INSTALL_RUNTIME_DEPS:-true}" == "true" ]]; then
+      log_warn "GNU Screen ('screen') not found (common after Cloud Shell VM reset); reinstalling..."
+      ensure_commands screen || {
+        log_error "GNU Screen ('screen') is required to run managed background sessions."
+        return 1
+      }
+    else
+      log_error "GNU Screen ('screen') is required to run managed background sessions."
+      return 1
+    fi
   fi
 
   acquire_lock "$LOCK_FILE" 10 || {
@@ -264,6 +274,10 @@ start_all_services() {
   fi
 
   if [[ "${PLAYIT_ENABLED:-true}" == "true" ]]; then
+    if ! command -v playit &>/dev/null && is_cloud_shell && command -v apt-get &>/dev/null; then
+      log_warn "playit binary not found (common after Cloud Shell VM reset); attempting reinstall..."
+      install_playit_ppa || log_warn "Could not auto-reinstall playit; skipping tunnel startup."
+    fi
     if command -v playit &>/dev/null; then
       if screen_session_exists "playit"; then
         stop_pid_gracefully "${PID_DIR}/playit.pid" 5

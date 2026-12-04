@@ -631,6 +631,53 @@ EOF
   PATH="${sb}/mock_bin:/usr/bin:/bin" "${sb}/mcserver" start >/dev/null 2>&1 || start_rc=$?
   assert_eq "1" "$start_rc" "Start fails cleanly when server/ is missing"
 
+  # Auto-install missing screen when apt-get is available (Cloud Shell VM reset recovery)
+  local sb_apt
+  sb_apt=$(create_sandbox)
+  create_mock_java "${sb_apt}/bin/java_bins/21/bin/java" "21" "sleep_daemon"
+  mkdir -p "${sb_apt}/server"
+  touch "${sb_apt}/server/server.jar"
+  (
+    export MAIN_DIR="$sb_apt"
+    source "${sb_apt}/lib/detection.sh"
+    write_server_manifest "paper" "1.21.11" "1.21.11-1" "java" "21" "jar" "server.jar" "java -jar server.jar nogui" "server"
+  )
+  cat > "${sb_apt}/mock_bin/apt-get" <<EOF
+#!/usr/bin/env bash
+if [[ "\$*" == *"install"* && "\$*" == *"screen"* ]]; then
+  cat > "${sb_apt}/mock_bin/screen" <<'EOSCR'
+#!/usr/bin/env bash
+exit 0
+EOSCR
+  chmod +x "${sb_apt}/mock_bin/screen"
+fi
+exit 0
+EOF
+  chmod +x "${sb_apt}/mock_bin/apt-get"
+  # Also ensure mock sudo passes through cleanly if EUID != 0
+  cat > "${sb_apt}/mock_bin/sudo" <<'EOF'
+#!/usr/bin/env bash
+if [[ "${1:-}" == "env" ]]; then
+  shift
+fi
+while [[ "${1:-}" == *=* ]]; do
+  export "$1"
+  shift
+done
+exec "$@"
+EOF
+  chmod +x "${sb_apt}/mock_bin/sudo"
+
+  # Verify ensure_commands installs screen into PATH using mocked apt-get
+  (
+    export MAIN_DIR="$sb_apt"
+    export PATH="${sb_apt}/mock_bin:/usr/bin:/bin"
+    source "${sb_apt}/lib/dependencies.sh"
+    ensure_commands screen >/dev/null
+    assert_file_exists "${sb_apt}/mock_bin/screen" "ensure_commands auto-installed missing screen"
+  )
+  rm -rf "$sb_apt"
+
   # Read-only backup target fails cleanly when permissions are insufficient (skip if running as root)
   if (( EUID != 0 )); then
     mkdir -p "${sb}/server/world" "${sb}/ro_backups"

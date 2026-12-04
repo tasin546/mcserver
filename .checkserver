@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+MAIN_DIR="$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+export MAIN_DIR
+export MCSERVER_LOG_COMPONENT="manager"
+
+# shellcheck source=lib/common.sh
+source "${MAIN_DIR}/lib/common.sh"
+# shellcheck source=lib/process.sh
+source "${MAIN_DIR}/lib/process.sh"
+
+SLEEP_TIME="${1:-0}"
+if [[ "$SLEEP_TIME" =~ ^[0-9]+$ ]] && (( SLEEP_TIME > 0 )); then
+  sleep "$SLEEP_TIME"
+fi
+
+if is_server_running; then
+  log_success "Server health check: OK (running)."
+  exit 0
+fi
+
+record_crash_event "Server health check failed: 'server' screen session / PID not active."
+log_info "Inspect logs/server.log and logs/crash.log for details."
+exit 1

@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+MAIN_DIR="$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+export MAIN_DIR
+export MCSERVER_LOG_COMPONENT="manager"
+
+# shellcheck source=lib/common.sh
+source "${MAIN_DIR}/lib/common.sh"
+# shellcheck source=lib/process.sh
+source "${MAIN_DIR}/lib/process.sh"
+
+stop_all_services

@@ -1,0 +1,17 @@
+# Server runtime files
+eula.txt
+server/
+bin/
+backups/
+logs/
+config/server.manifest
+
+# Tunnel binaries
+playit
+ngrok
+
+# Sentinel files
+.stop_requested
+
+# Legacy Forge wrapper
+forge_run.sh

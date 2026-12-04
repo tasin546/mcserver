@@ -1,0 +1,165 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+SCRIPT_DIR="$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+MAIN_DIR="$(cd -P "${SCRIPT_DIR}/.." && pwd)"
+export MAIN_DIR
+export MCSERVER_LOG_COMPONENT="install"
+
+# shellcheck source=lib/common.sh
+source "${MAIN_DIR}/lib/common.sh"
+# shellcheck source=lib/config.sh
+source "${MAIN_DIR}/lib/config.sh"
+# shellcheck source=lib/dependencies.sh
+source "${MAIN_DIR}/lib/dependencies.sh"
+# shellcheck source=lib/runtime.sh
+source "${MAIN_DIR}/lib/runtime.sh"
+# shellcheck source=lib/detection.sh
+source "${MAIN_DIR}/lib/detection.sh"
+
+trap cleanup_temp_paths EXIT
+
+load_mcserver_config || exit 1
+ensure_commands curl jq || exit 1
+check_disk_space_mb 600 "$MAIN_DIR" || exit 1
+
+mkdir -p "${MAIN_DIR}/server" "${MAIN_DIR}/logs"
+cd "${MAIN_DIR}/server"
+
+PROMOS_URL="https://files.minecraftforge.net/maven/net/minecraftforge/forge/promotions_slim.json"
+MAVEN_BASE="https://maven.minecraftforge.net/net/minecraftforge/forge"
+
+log_info "Fetching Forge promotions data..."
+PROMOS_JSON=$(http_get "$PROMOS_URL" "application/json")
+
+BUILD_TYPE="${FORGE_BUILD_TYPE:-}"
+if [[ -z "$BUILD_TYPE" ]]; then
+  if [[ "${NON_INTERACTIVE:-false}" == "true" ]]; then
+    BUILD_TYPE="recommended"
+  else
+    printf '\n> Select Forge build type:\n  [1] recommended (default)\n  [2] latest\n'
+    read -rp "Enter choice [1-2]: " bt_choice
+    case "${bt_choice:-1}" in
+      1) BUILD_TYPE="recommended" ;;
+      2) BUILD_TYPE="latest" ;;
+      *)
+        log_error "Invalid Forge build type choice: '$bt_choice'"
+        exit 1
+        ;;
+    esac
+  fi
+fi
+
+MC_VER="${FORGE_MC_VERSION:-${MINECRAFT_VERSION:-}}"
+if [[ -z "$MC_VER" && "${NON_INTERACTIVE:-false}" != "true" ]]; then
+  printf '\nCheck versions at: %s\n' "$PROMOS_URL"
+  read -rp "> Enter Minecraft version (or press Enter for latest): " MC_VER
+fi
+[[ -z "$MC_VER" ]] && MC_VER="latest"
+
+if [[ "$MC_VER" == "latest" ]]; then
+  # Extract unique MC versions from promo keys and pick highest semver (handles 1.21.x and 26.x)
+  MC_VER=$(jq -r '.promos | keys[] | sub("-(latest|recommended)$"; "")' <<< "$PROMOS_JSON" | sort -u | pick_highest_semver)
+  if [[ -z "$MC_VER" ]]; then
+    log_error "Failed to determine latest Minecraft version for Forge."
+    exit 1
+  fi
+  log_info "Detected latest Forge Minecraft version: ${MC_VER}"
+fi
+
+FORGE_VER="${FORGE_VERSION:-}"
+if [[ -z "$FORGE_VER" ]]; then
+  FORGE_VER=$(jq -r --arg k "${MC_VER}-${BUILD_TYPE}" '.promos[$k] // empty' <<< "$PROMOS_JSON")
+  if [[ -z "$FORGE_VER" && "$BUILD_TYPE" == "recommended" ]]; then
+    log_warn "No 'recommended' Forge build for ${MC_VER}; falling back to 'latest'."
+    FORGE_VER=$(jq -r --arg k "${MC_VER}-latest" '.promos[$k] // empty' <<< "$PROMOS_JSON")
+  fi
+fi
+
+if [[ -z "$FORGE_VER" ]]; then
+  log_error "No Forge build found for Minecraft '${MC_VER}'."
+  exit 1
+fi
+
+if [[ "$MC_VER" == "1.7.10" || "$MC_VER" == "1.8.9" ]]; then
+  ARTIFACT_ID="${MC_VER}-${FORGE_VER}-${MC_VER}"
+else
+  ARTIFACT_ID="${MC_VER}-${FORGE_VER}"
+fi
+
+INSTALLER_URL="${MAVEN_BASE}/${ARTIFACT_ID}/forge-${ARTIFACT_ID}-installer.jar"
+SHA1_URL="${INSTALLER_URL}.sha1"
+INSTALLER_SHA1=""
+INSTALLER_SHA1=$(http_get "$SHA1_URL" 2>/dev/null | tr -d '[:space:]' || true)
+[[ "$INSTALLER_SHA1" =~ ^[0-9a-fA-F]{40}$ ]] || INSTALLER_SHA1=""
+
+REQ_JAVA=$(recommend_java_version "forge" "$MC_VER")
+JAVA_BIN=$(ensure_java_runtime "$REQ_JAVA" true)
+
+INSTALLER_JAR="${MAIN_DIR}/server/forge-installer.jar"
+log_info "Downloading Forge ${ARTIFACT_ID} installer..."
+download_file_verified "$INSTALLER_URL" "$INSTALLER_JAR" "$INSTALLER_SHA1" "sha1"
+
+log_info "Running Forge server installer with Java ${REQ_JAVA} (${JAVA_BIN})..."
+if ! "$JAVA_BIN" -jar "$INSTALLER_JAR" --installServer >> "${MAIN_DIR}/logs/install.log" 2>&1; then
+  log_error "Forge installer failed. Check logs/install.log for details."
+  rm -f "$INSTALLER_JAR"
+  exit 1
+fi
+rm -f "$INSTALLER_JAR"
+
+printf 'eula=true\n' > "${MAIN_DIR}/server/eula.txt"
+
+if [[ -f "${MAIN_DIR}/server/run.sh" ]]; then
+  UNIX_ARGS="libraries/net/minecraftforge/forge/${ARTIFACT_ID}/unix_args.txt"
+  if [[ ! -f "${MAIN_DIR}/server/${UNIX_ARGS}" ]]; then
+    log_error "Expected Forge unix_args.txt not found at server/${UNIX_ARGS}"
+    exit 1
+  fi
+  cat > "${MAIN_DIR}/server/run.sh" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+JAVA_EXEC="\${MCSERVER_JAVA_BIN:-${JAVA_BIN}}"
+exec "\$JAVA_EXEC" @user_jvm_args.txt @"${UNIX_ARGS}" "\$@"
+EOF
+  chmod +x "${MAIN_DIR}/server/run.sh"
+
+  write_server_manifest \
+    "forge" \
+    "$MC_VER" \
+    "$FORGE_VER" \
+    "java" \
+    "$REQ_JAVA" \
+    "forge_run" \
+    "run.sh" \
+    "./run.sh nogui" \
+    "server"
+else
+  FORGE_JAR=""
+  for candidate in \
+    "forge-${ARTIFACT_ID}-universal.jar" \
+    "forge-${ARTIFACT_ID}.jar"; do
+    if [[ -f "${MAIN_DIR}/server/${candidate}" ]]; then
+      FORGE_JAR="$candidate"
+      break
+    fi
+  done
+  if [[ -z "$FORGE_JAR" ]]; then
+    log_error "Forge server installation completed but neither run.sh nor Forge JAR was found."
+    exit 1
+  fi
+  mv -f "${MAIN_DIR}/server/${FORGE_JAR}" "${MAIN_DIR}/server/server.jar"
+
+  write_server_manifest \
+    "forge" \
+    "$MC_VER" \
+    "$FORGE_VER" \
+    "java" \
+    "$REQ_JAVA" \
+    "jar" \
+    "server.jar" \
+    "java -jar server.jar nogui" \
+    "server"
+fi
+
+log_success "Forge ${ARTIFACT_ID} installed (Java ${REQ_JAVA} configured)."

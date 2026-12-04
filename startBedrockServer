@@ -1,0 +1,104 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+MAIN_DIR="$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+export MAIN_DIR
+export MCSERVER_LOG_COMPONENT="server"
+
+# shellcheck source=lib/common.sh
+source "${MAIN_DIR}/lib/common.sh"
+# shellcheck source=lib/config.sh
+source "${MAIN_DIR}/lib/config.sh"
+# shellcheck source=lib/runtime.sh
+source "${MAIN_DIR}/lib/runtime.sh"
+# shellcheck source=lib/detection.sh
+source "${MAIN_DIR}/lib/detection.sh"
+# shellcheck source=lib/process.sh
+source "${MAIN_DIR}/lib/process.sh"
+
+ensure_pid_dir
+load_mcserver_config || exit 1
+detect_installed_server || exit 1
+
+if [[ "$DETECTED_RUNTIME_TYPE" != "bedrock_native" && "$DETECTED_RUNTIME_TYPE" != "php" ]]; then
+  log_error "Detected server '${DETECTED_SERVER_TYPE}' uses runtime '${DETECTED_RUNTIME_TYPE}'; use startJavaServer instead."
+  exit 1
+fi
+
+preflight_runtime_check || exit 1
+
+printf '%s\n' "$$" > "${PID_DIR}/supervisor.pid"
+CHILD_PID=""
+
+cleanup_supervisor() {
+  if [[ -n "$CHILD_PID" ]] && kill -0 "$CHILD_PID" 2>/dev/null; then
+    kill -TERM "$CHILD_PID" 2>/dev/null || true
+    wait "$CHILD_PID" 2>/dev/null || true
+  fi
+  rm -f "${PID_DIR}/server.pid" "${PID_DIR}/supervisor.pid" "${PID_DIR}/server.started_at"
+}
+trap cleanup_supervisor EXIT INT TERM
+
+cd "$DETECTED_SERVER_DIR"
+
+CRASH_COUNT=0
+MAX_CRASHES="${RESTART_LIMIT:-5}"
+BASE_DELAY="${RESTART_DELAY:-10}"
+MAX_DELAY="${RESTART_MAX_DELAY:-120}"
+STABLE_UPTIME="${STABLE_UPTIME_SECONDS:-60}"
+SERVER_LOG="${MAIN_DIR}/logs/server.log"
+
+log_info "Starting ${DETECTED_SERVER_TYPE} (${DETECTED_RUNTIME_TYPE})..."
+
+while true; do
+  if [[ -f "$STOP_SENTINEL" ]]; then
+    log_info "Stop sentinel detected; exiting Bedrock/PHP server supervisor."
+    break
+  fi
+
+  START_TS=$(printf '%(%s)T' -1)
+  printf '%s\n' "$START_TS" > "${PID_DIR}/server.started_at"
+
+  set +e
+  if [[ "$DETECTED_RUNTIME_TYPE" == "bedrock_native" ]]; then
+    chmod +x "./${DETECTED_SERVER_ENTRY:-bedrock_server}" 2>/dev/null || true
+    LD_LIBRARY_PATH="." "./${DETECTED_SERVER_ENTRY:-bedrock_server}" > >(tee -a "$SERVER_LOG") 2>&1 &
+    CHILD_PID=$!
+  else
+    # PocketMine-MP via validated PHP binary
+    PHPRC="" "$RESOLVED_PHP_BIN" "$DETECTED_SERVER_ENTRY" --no-wizard > >(tee -a "$SERVER_LOG") 2>&1 &
+    CHILD_PID=$!
+  fi
+
+  printf '%s\n' "$CHILD_PID" > "${PID_DIR}/server.pid"
+  wait "$CHILD_PID"
+  EXIT_CODE=$?
+  set -e
+
+  CHILD_PID=""
+  rm -f "${PID_DIR}/server.pid" "${PID_DIR}/server.started_at"
+
+  END_TS=$(printf '%(%s)T' -1)
+  RUN_DURATION=$(( END_TS - START_TS ))
+
+  if [[ -f "$STOP_SENTINEL" ]]; then
+    log_info "${DETECTED_SERVER_TYPE} stopped gracefully."
+    break
+  fi
+
+  if (( RUN_DURATION >= STABLE_UPTIME )); then
+    CRASH_COUNT=0
+  fi
+
+  CRASH_COUNT=$(( CRASH_COUNT + 1 ))
+  record_crash_event "${DETECTED_SERVER_TYPE} exited with code ${EXIT_CODE} after ${RUN_DURATION}s (crash #${CRASH_COUNT}/${MAX_CRASHES})."
+
+  if (( CRASH_COUNT >= MAX_CRASHES )); then
+    record_crash_event "Crash limit (${MAX_CRASHES}) reached. Halting auto-restart; inspect logs/server.log."
+    exit 1
+  fi
+
+  DELAY=$(calculate_backoff_delay "$CRASH_COUNT" "$BASE_DELAY" "$MAX_DELAY")
+  log_warn "Restarting ${DETECTED_SERVER_TYPE} in ${DELAY}s..."
+  sleep "$DELAY"
+done

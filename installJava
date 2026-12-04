@@ -1,0 +1,106 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+MAIN_DIR="$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+export MAIN_DIR
+export MCSERVER_LOG_COMPONENT="install"
+
+# shellcheck source=lib/common.sh
+source "${MAIN_DIR}/lib/common.sh"
+# shellcheck source=lib/config.sh
+source "${MAIN_DIR}/lib/config.sh"
+# shellcheck source=lib/dependencies.sh
+source "${MAIN_DIR}/lib/dependencies.sh"
+
+trap cleanup_temp_paths EXIT
+
+load_mcserver_config || exit 1
+ensure_commands screen curl jq || exit 1
+
+CLI_TYPE=""
+while (( $# > 0 )); do
+  case "$1" in
+    --type) CLI_TYPE="${2:-}"; shift 2 ;;
+    *) log_error "Unknown option in installJava: $1"; exit 1 ;;
+  esac
+done
+
+run_java_installer() {
+  local script_name="$1"
+  local script_path="${MAIN_DIR}/JavaInstallScripts/${script_name}"
+  if [[ ! -f "$script_path" ]]; then
+    log_error "Installer script missing: $script_path"
+    return 1
+  fi
+  chmod +x "$script_path"
+  "$script_path"
+}
+
+mkdir -p "${MAIN_DIR}/server"
+
+if [[ -n "$CLI_TYPE" ]]; then
+  case "$CLI_TYPE" in
+    vanilla_java) run_java_installer "VanillaInstall" ;;
+    paper)        run_java_installer "PaperInstall" ;;
+    forge)        run_java_installer "ForgeInstall" ;;
+    sponge)       run_java_installer "SpongeInstall" ;;
+    fabric)       run_java_installer "FabricInstall" ;;
+    spigot)       run_java_installer "SpigotInstall" ;;
+    bungeecord)   run_java_installer "BungeecordInstall" ;;
+    velocity)     run_java_installer "VelocityInstall" ;;
+    *)
+      log_error "Unsupported Java server type: '$CLI_TYPE'"
+      exit 1
+      ;;
+  esac
+else
+  printf '\n-- Pick the Java server type to install: --\n'
+  printf '  [1] Vanilla     (Official Mojang server)\n'
+  printf '  [2] Paper       (High-performance, plugin support)\n'
+  printf '  [3] Forge       (Mod support)\n'
+  printf '  [4] Sponge      (SpongeVanilla plugin API)\n'
+  printf '  [5] Fabric      (Lightweight mod support)\n'
+  printf '  [6] Spigot      (Plugin support, compiled from source)\n'
+  printf '  [7] BungeeCord  (Classic proxy for multi-server networks)\n'
+  printf '  [8] Velocity    (Modern high-performance proxy)\n\n'
+
+  while true; do
+    read -rp "Enter choice [1-8]: " choice
+    case "${choice:-1}" in
+      1) run_java_installer "VanillaInstall" && break ;;
+      2) run_java_installer "PaperInstall" && break ;;
+      3) run_java_installer "ForgeInstall" && break ;;
+      4) run_java_installer "SpongeInstall" && break ;;
+      5) run_java_installer "FabricInstall" && break ;;
+      6) run_java_installer "SpigotInstall" && break ;;
+      7) run_java_installer "BungeecordInstall" && break ;;
+      8) run_java_installer "VelocityInstall" && break ;;
+      *) log_error "Invalid choice '$choice'. Please enter 1-8." ;;
+    esac
+  done
+fi
+
+if [[ "${SKIP_PLAYIT:-false}" != "true" && "${PLAYIT_ENABLED:-true}" == "true" ]]; then
+  if ! install_playit_ppa; then
+    log_warn "Playit.gg installation failed. You can install it manually later or disable PLAYIT_ENABLED in config/server.conf."
+  fi
+fi
+
+if [[ "${NON_INTERACTIVE:-false}" != "true" ]]; then
+  printf '\n-- Would you like to start the server now? --\n  [1] Yes\n  [2] No\n\n'
+  while true; do
+    read -rp "Enter choice [1-2]: " start_now
+    case "${start_now:-2}" in
+      1)
+        exec "${MAIN_DIR}/startserver"
+        ;;
+      2)
+        log_info "You can start the server later with ./startserver or ./mcserver start"
+        break
+        ;;
+      *)
+        log_error "Invalid choice. Enter 1 or 2."
+        ;;
+    esac
+  done
+fi

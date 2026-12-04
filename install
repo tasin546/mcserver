@@ -1,0 +1,158 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+MAIN_DIR="$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+export MAIN_DIR
+export MCSERVER_LOG_COMPONENT="install"
+
+# shellcheck source=lib/common.sh
+source "${MAIN_DIR}/lib/common.sh"
+# shellcheck source=lib/config.sh
+source "${MAIN_DIR}/lib/config.sh"
+# shellcheck source=lib/dependencies.sh
+source "${MAIN_DIR}/lib/dependencies.sh"
+# shellcheck source=lib/runtime.sh
+source "${MAIN_DIR}/lib/runtime.sh"
+
+trap cleanup_temp_paths EXIT
+
+usage() {
+  cat <<'EOF'
+Usage: ./install [options]
+  --type <server_type>   Non-interactive server type:
+                         vanilla_java, paper, forge, sponge, fabric, spigot,
+                         bungeecord, velocity, vanilla_bedrock, powernukkitx, pocketmine
+  --version <mc_ver>     Target Minecraft/software version (default: latest)
+  --java <17|21|25|auto> Java major version override (default: auto)
+  --non-interactive      Skip interactive prompts where defaults exist
+  --skip-playit          Skip Playit.gg APT installation
+  -h, --help             Show this help message
+EOF
+}
+
+CLI_SERVER_TYPE=""
+CLI_VERSION=""
+CLI_JAVA=""
+SKIP_PLAYIT="${SKIP_PLAYIT:-false}"
+
+while (( $# > 0 )); do
+  case "$1" in
+    --type)
+      CLI_SERVER_TYPE="${2:-}"
+      shift 2
+      ;;
+    --version)
+      CLI_VERSION="${2:-}"
+      shift 2
+      ;;
+    --java)
+      CLI_JAVA="${2:-}"
+      shift 2
+      ;;
+    --non-interactive)
+      export NON_INTERACTIVE="true"
+      shift
+      ;;
+    --skip-playit)
+      SKIP_PLAYIT="true"
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      log_error "Unknown option: $1"
+      usage
+      exit 1
+      ;;
+  esac
+done
+
+export SKIP_PLAYIT
+[[ -n "$CLI_VERSION" ]] && export MINECRAFT_VERSION="$CLI_VERSION"
+[[ -n "$CLI_JAVA" ]] && export JAVA_VERSION="$CLI_JAVA"
+
+load_mcserver_config || exit 1
+check_os_compatibility
+
+if is_cloud_shell; then
+  log_info "Google Cloud Shell environment detected ($(get_total_ram_mb)MB RAM, $(nproc 2>/dev/null || echo 1) vCPU)."
+fi
+
+log_info "Checking required dependencies..."
+ensure_commands curl wget tar jq screen || exit 1
+check_disk_space_mb 500 "$MAIN_DIR" || exit 1
+
+mkdir -p "${MAIN_DIR}/bin" "${MAIN_DIR}/server" "${MAIN_DIR}/logs" "${MAIN_DIR}/config"
+
+# Ensure executable permissions across scripts
+chmod +x "${MAIN_DIR}"/mcserver "${MAIN_DIR}"/install "${MAIN_DIR}"/installJava "${MAIN_DIR}"/installBedrock \
+  "${MAIN_DIR}"/startserver "${MAIN_DIR}"/stopserver "${MAIN_DIR}"/startJavaServer "${MAIN_DIR}"/startBedrockServer \
+  "${MAIN_DIR}"/startPlayIt "${MAIN_DIR}"/startAfk "${MAIN_DIR}"/uninstall "${MAIN_DIR}"/update \
+  "${MAIN_DIR}"/backup "${MAIN_DIR}"/.checkserver 2>/dev/null || true
+chmod +x "${MAIN_DIR}"/JavaInstallScripts/* "${MAIN_DIR}"/BedrockInstallScripts/* "${MAIN_DIR}"/lib/*.sh 2>/dev/null || true
+
+TARGET_TYPE="${CLI_SERVER_TYPE:-${SERVER_TYPE:-}}"
+if [[ -n "$TARGET_TYPE" ]]; then
+  if ! is_valid_server_type "$TARGET_TYPE"; then
+    log_error "Invalid server type: '$TARGET_TYPE'"
+    exit 1
+  fi
+  case "$TARGET_TYPE" in
+    vanilla_java|paper|forge|sponge|fabric|spigot|bungeecord|velocity)
+      export NON_INTERACTIVE="${NON_INTERACTIVE:-true}"
+      if [[ -n "${JAVA_VERSION:-}" && "${JAVA_VERSION}" != "auto" ]]; then
+        ensure_java_runtime "$JAVA_VERSION" true >/dev/null
+      fi
+      exec "${MAIN_DIR}/installJava" --type "$TARGET_TYPE"
+      ;;
+    vanilla_bedrock|powernukkitx|pocketmine)
+      export NON_INTERACTIVE="${NON_INTERACTIVE:-true}"
+      exec "${MAIN_DIR}/installBedrock" --type "$TARGET_TYPE"
+      ;;
+  esac
+fi
+
+if [[ "${NON_INTERACTIVE:-false}" == "true" ]]; then
+  log_error "--type <server_type> is required in non-interactive mode."
+  exit 1
+fi
+
+printf '\nWhich Server family do you want to install?\n'
+printf '  [1] Java Edition / Proxy (Vanilla, Paper, Fabric, Forge, Spigot, Sponge, BungeeCord, Velocity)\n'
+printf '  [2] Bedrock Edition      (Vanilla Bedrock, PowerNukkitX, PocketMine-MP)\n\n'
+
+while true; do
+  read -rp "Enter choice [1-2]: " family_choice
+  case "$family_choice" in
+    1)
+      printf '\nJava Runtime Selection (auto-recommended per server version if "auto"):\n'
+      printf '  [1] Auto-detect per server/MC version (recommended: Java 17/21/25)\n'
+      printf '  [2] Java 25 LTS (Minecraft 26.1+, Velocity 4.x)\n'
+      printf '  [3] Java 21 LTS (Minecraft 1.20.5 - 1.21.11, PowerNukkitX, Sponge)\n'
+      printf '  [4] Java 17 LTS (Minecraft 1.17 - 1.20.4)\n\n'
+      while true; do
+        read -rp "Enter choice [1-4] (default 1): " j_choice
+        case "${j_choice:-1}" in
+          1) export JAVA_VERSION="auto"; break ;;
+          2) export JAVA_VERSION="25"; ensure_java_runtime 25 true >/dev/null; break ;;
+          3) export JAVA_VERSION="21"; ensure_java_runtime 21 true >/dev/null; break ;;
+          4) export JAVA_VERSION="17"; ensure_java_runtime 17 true >/dev/null; break ;;
+          *) log_error "Invalid choice '$j_choice'. Enter 1-4." ;;
+        esac
+      done
+      "${MAIN_DIR}/installJava"
+      break
+      ;;
+    2)
+      "${MAIN_DIR}/installBedrock"
+      break
+      ;;
+    *)
+      log_error "Invalid choice '$family_choice'. Please enter 1 or 2."
+      ;;
+  esac
+done
+
+log_success "Installation process complete!"

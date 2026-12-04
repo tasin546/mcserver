@@ -1,0 +1,81 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+SCRIPT_DIR="$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+MAIN_DIR="$(cd -P "${SCRIPT_DIR}/.." && pwd)"
+export MAIN_DIR
+export MCSERVER_LOG_COMPONENT="install"
+
+# shellcheck source=lib/common.sh
+source "${MAIN_DIR}/lib/common.sh"
+# shellcheck source=lib/config.sh
+source "${MAIN_DIR}/lib/config.sh"
+# shellcheck source=lib/dependencies.sh
+source "${MAIN_DIR}/lib/dependencies.sh"
+# shellcheck source=lib/runtime.sh
+source "${MAIN_DIR}/lib/runtime.sh"
+# shellcheck source=lib/detection.sh
+source "${MAIN_DIR}/lib/detection.sh"
+
+trap cleanup_temp_paths EXIT
+
+load_mcserver_config || exit 1
+ensure_commands curl git || exit 1
+check_disk_space_mb 1000 "$MAIN_DIR" || exit 1
+
+mkdir -p "${MAIN_DIR}/server" "${MAIN_DIR}/logs"
+
+# -- EDIT HERE | DO NOT EDIT ABOVE -- #
+BUILD_URL="${BUILD_URL:-https://hub.spigotmc.org/jenkins/job/BuildTools/lastSuccessfulBuild/artifact/target/BuildTools.jar}"
+# -- EDIT HERE | DO NOT EDIT BELOW -- #
+
+MC_VER="${SPIGOT_VERSION:-${MINECRAFT_VERSION:-latest}}"
+if [[ -z "$MC_VER" && "${NON_INTERACTIVE:-false}" != "true" ]]; then
+  read -rp "> Enter Minecraft version for Spigot (or press Enter for latest): " MC_VER
+fi
+[[ -z "$MC_VER" ]] && MC_VER="latest"
+
+REQ_JAVA=$(recommend_java_version "spigot" "$MC_VER")
+JAVA_BIN=$(ensure_java_runtime "$REQ_JAVA" true)
+
+BUILD_DIR=$(make_temp_dir "spigot-buildtools")
+BUILDTOOLS_JAR="${BUILD_DIR}/BuildTools.jar"
+
+log_info "Downloading Spigot BuildTools.jar..."
+download_file_verified "$BUILD_URL" "$BUILDTOOLS_JAR"
+
+log_info "Compiling Spigot (${MC_VER}) with Java ${REQ_JAVA} — this may take several minutes..."
+(
+  cd "$BUILD_DIR"
+  "$JAVA_BIN" -jar "$BUILDTOOLS_JAR" --rev "$MC_VER"
+) >> "${MAIN_DIR}/logs/install.log" 2>&1 || {
+  log_error "Spigot BuildTools failed. Check logs/install.log for details."
+  exit 1
+}
+
+BUILT_JAR=$(find "$BUILD_DIR" -maxdepth 1 -type f -name 'spigot-*.jar' | head -n 1)
+if [[ -z "$BUILT_JAR" || ! -s "$BUILT_JAR" ]]; then
+  log_error "Could not find compiled spigot-*.jar in BuildTools output."
+  exit 1
+fi
+
+if [[ -f "${MAIN_DIR}/server/server.jar" ]]; then
+  mv -f "${MAIN_DIR}/server/server.jar" "${MAIN_DIR}/server/server.jar.old"
+fi
+mv -f "$BUILT_JAR" "${MAIN_DIR}/server/server.jar"
+
+BUILT_VER=$(basename "$BUILT_JAR" .jar)
+BUILT_VER="${BUILT_VER#spigot-}"
+
+write_server_manifest \
+  "spigot" \
+  "${BUILT_VER:-$MC_VER}" \
+  "${BUILT_VER:-$MC_VER}" \
+  "java" \
+  "$REQ_JAVA" \
+  "jar" \
+  "server.jar" \
+  "java -jar server.jar nogui" \
+  "server"
+
+log_success "Spigot ${BUILT_VER:-$MC_VER} built and installed (Java ${REQ_JAVA})."

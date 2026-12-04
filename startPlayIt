@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+MAIN_DIR="$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+export MAIN_DIR
+export MCSERVER_LOG_COMPONENT="manager"
+
+# shellcheck source=lib/common.sh
+source "${MAIN_DIR}/lib/common.sh"
+# shellcheck source=lib/dependencies.sh
+source "${MAIN_DIR}/lib/dependencies.sh"
+# shellcheck source=lib/process.sh
+source "${MAIN_DIR}/lib/process.sh"
+
+ensure_pid_dir
+
+if ! command -v playit &>/dev/null; then
+  log_warn "playit is not installed; attempting installation..."
+  install_playit_ppa || exit 1
+fi
+
+printf '%s\n' "$$" > "${PID_DIR}/playit.pid"
+trap 'rm -f "${PID_DIR}/playit.pid"' EXIT INT TERM
+
+log_info "Starting Playit.gg tunnel..."
+cd "$MAIN_DIR"
+exec playit

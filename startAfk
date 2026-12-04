@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+MAIN_DIR="$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+export MAIN_DIR
+export MCSERVER_LOG_COMPONENT="manager"
+
+# shellcheck source=lib/common.sh
+source "${MAIN_DIR}/lib/common.sh"
+# shellcheck source=lib/config.sh
+source "${MAIN_DIR}/lib/config.sh"
+# shellcheck source=lib/process.sh
+source "${MAIN_DIR}/lib/process.sh"
+
+ensure_pid_dir
+load_mcserver_config || exit 1
+
+INTERVAL="${AFK_INTERVAL_SECONDS:-240}"
+LOG_FILE="${MAIN_DIR}/logs/keepalive.log"
+
+printf '%s\n' "$$" > "${PID_DIR}/afk.pid"
+trap 'rm -f "${PID_DIR}/afk.pid"' EXIT INT TERM
+
+log_info "Keep-alive heartbeat started (interval=${INTERVAL}s)."
+
+TICK=0
+while true; do
+  TICK=$(( TICK + 1 ))
+  printf -v TS '%(%Y-%m-%d %H:%M:%S)T' -1
+  MSG="[Heartbeat #${TICK}] ${TS} - Server keep-alive active."
+  _rotate_log_if_needed "$LOG_FILE"
+  printf '%s\n' "$MSG" | tee -a "$LOG_FILE"
+
+  if ! is_server_running; then
+    printf '[WARN] %s - Server is not currently running.\n' "$TS" | tee -a "$LOG_FILE"
+  fi
+
+  sleep "$INTERVAL"
+done

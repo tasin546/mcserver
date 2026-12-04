@@ -1,0 +1,94 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+SCRIPT_DIR="$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+MAIN_DIR="$(cd -P "${SCRIPT_DIR}/.." && pwd)"
+export MAIN_DIR
+export MCSERVER_LOG_COMPONENT="install"
+
+# shellcheck source=lib/common.sh
+source "${MAIN_DIR}/lib/common.sh"
+# shellcheck source=lib/config.sh
+source "${MAIN_DIR}/lib/config.sh"
+# shellcheck source=lib/dependencies.sh
+source "${MAIN_DIR}/lib/dependencies.sh"
+# shellcheck source=lib/runtime.sh
+source "${MAIN_DIR}/lib/runtime.sh"
+# shellcheck source=lib/detection.sh
+source "${MAIN_DIR}/lib/detection.sh"
+
+trap cleanup_temp_paths EXIT
+
+load_mcserver_config || exit 1
+ensure_commands curl jq tar || exit 1
+check_disk_space_mb 350 "$MAIN_DIR" || exit 1
+
+if [[ "$(detect_arch)" != "x64" ]]; then
+  log_error "Official PocketMine-MP Linux PHP binaries only support x86_64 (detected: $(uname -m))."
+  exit 1
+fi
+
+mkdir -p "${MAIN_DIR}/server"
+cd "${MAIN_DIR}/server"
+
+# -- EDIT HERE | DO NOT EDIT ABOVE -- #
+VERSION="${VERSION:-${MINECRAFT_VERSION:-latest}}"
+GITHUB_PACKAGE="pmmp/PocketMine-MP"
+# -- EDIT HERE | DO NOT EDIT BELOW -- #
+
+log_info "Resolving PocketMine-MP (${VERSION}) release..."
+if ! pmmp_res=$(github_resolve_release_asset "$GITHUB_PACKAGE" "$VERSION" 'PocketMine-MP\.phar$'); then
+  if [[ "$VERSION" != "latest" ]]; then
+    log_warn "PocketMine-MP version '${VERSION}' not found; falling back to latest..."
+    pmmp_res=$(github_resolve_release_asset "$GITHUB_PACKAGE" "latest" 'PocketMine-MP\.phar$') || true
+  fi
+fi
+
+if [[ -z "${pmmp_res:-}" ]]; then
+  log_error "Could not resolve PocketMine-MP.phar release from https://github.com/${GITHUB_PACKAGE}/releases"
+  exit 1
+fi
+
+PMMP_TAG="${pmmp_res%%|*}"
+PMMP_URL="${pmmp_res#*|}"
+
+log_info "Downloading PocketMine-MP ${PMMP_TAG}..."
+download_file_verified "$PMMP_URL" "${MAIN_DIR}/server/PocketMine-MP.phar"
+
+log_info "Resolving official PHP binary for PocketMine-MP 5..."
+if ! php_res=$(github_resolve_release_asset "pmmp/PHP-Binaries" "latest" '^PHP-.*Linux-x86_64-PM5\.tar\.gz$'); then
+  log_error "Could not resolve Linux x86_64 PHP binary from pmmp/PHP-Binaries."
+  exit 1
+fi
+
+PHP_TAG="${php_res%%|*}"
+PHP_URL="${php_res#*|}"
+PHP_ARCHIVE=$(make_temp_file "pmmp-php")
+
+log_info "Downloading PHP binary (${PHP_TAG})..."
+download_file_verified "$PHP_URL" "$PHP_ARCHIVE"
+
+log_info "Extracting PHP runtime into server/..."
+safe_extract_tar "$PHP_ARCHIVE" "${MAIN_DIR}/server"
+
+PHP_BIN=$(find_pocketmine_php "${MAIN_DIR}/server") || {
+  log_error "PHP binary not found after extracting ${PHP_TAG}."
+  exit 1
+}
+validate_php_for_pocketmine "$PHP_BIN"
+
+mkdir -p players worlds plugins resource_packs
+touch banned-ips.txt banned-players.txt ops.txt white-list.txt server.log
+
+write_server_manifest \
+  "pocketmine" \
+  "bedrock" \
+  "$PMMP_TAG" \
+  "php" \
+  "" \
+  "pocketmine_phar" \
+  "PocketMine-MP.phar" \
+  "${PHP_BIN} PocketMine-MP.phar --no-wizard" \
+  "server"
+
+log_success "PocketMine-MP ${PMMP_TAG} installed with validated PHP runtime (${PHP_BIN})."

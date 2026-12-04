@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+MAIN_DIR="$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+export MAIN_DIR
+
+# shellcheck source=lib/lifecycle.sh
+source "${MAIN_DIR}/lib/lifecycle.sh"
+
+run_toolkit_update "$@"

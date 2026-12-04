@@ -1,0 +1,93 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+SCRIPT_DIR="$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+MAIN_DIR="$(cd -P "${SCRIPT_DIR}/.." && pwd)"
+export MAIN_DIR
+export MCSERVER_LOG_COMPONENT="install"
+
+# shellcheck source=lib/common.sh
+source "${MAIN_DIR}/lib/common.sh"
+# shellcheck source=lib/config.sh
+source "${MAIN_DIR}/lib/config.sh"
+# shellcheck source=lib/dependencies.sh
+source "${MAIN_DIR}/lib/dependencies.sh"
+# shellcheck source=lib/runtime.sh
+source "${MAIN_DIR}/lib/runtime.sh"
+# shellcheck source=lib/detection.sh
+source "${MAIN_DIR}/lib/detection.sh"
+
+trap cleanup_temp_paths EXIT
+
+load_mcserver_config || exit 1
+ensure_commands curl jq || exit 1
+check_disk_space_mb 350 "$MAIN_DIR" || exit 1
+
+mkdir -p "${MAIN_DIR}/server"
+cd "${MAIN_DIR}/server"
+
+API_BASE="https://dl-api.spongepowered.org/v2/groups/org.spongepowered/artifacts/spongevanilla"
+MC_VER="${SPONGE_MC_VERSION:-${MINECRAFT_VERSION:-}}"
+
+if [[ -z "$MC_VER" && "${NON_INTERACTIVE:-false}" != "true" ]]; then
+  printf '\nAvailable SpongeVanilla versions: https://spongepowered.org/downloads/spongevanilla\n'
+  read -rp "> Enter Minecraft version for SpongeVanilla (e.g. 1.21.10, or Enter for latest): " MC_VER
+fi
+[[ -z "$MC_VER" ]] && MC_VER="latest"
+
+log_info "Querying SpongePowered Downloads API v2..."
+if [[ "$MC_VER" == "latest" ]]; then
+  VERSIONS_JSON=$(http_get "${API_BASE}/versions?recommended=true&limit=1" "application/json")
+  ARTIFACT_VERSION=$(jq -r '.artifacts | keys[0] // empty' <<< "$VERSIONS_JSON")
+  if [[ -z "$ARTIFACT_VERSION" ]]; then
+    VERSIONS_JSON=$(http_get "${API_BASE}/versions?limit=1" "application/json")
+    ARTIFACT_VERSION=$(jq -r '.artifacts | keys[0] // empty' <<< "$VERSIONS_JSON")
+  fi
+else
+  VERSIONS_JSON=$(http_get "${API_BASE}/versions?tags=minecraft:${MC_VER}&recommended=true&limit=1" "application/json")
+  ARTIFACT_VERSION=$(jq -r '.artifacts | keys[0] // empty' <<< "$VERSIONS_JSON")
+  if [[ -z "$ARTIFACT_VERSION" ]]; then
+    log_warn "No recommended SpongeVanilla build for MC ${MC_VER}; trying latest build..."
+    VERSIONS_JSON=$(http_get "${API_BASE}/versions?tags=minecraft:${MC_VER}&limit=1" "application/json")
+    ARTIFACT_VERSION=$(jq -r '.artifacts | keys[0] // empty' <<< "$VERSIONS_JSON")
+  fi
+fi
+
+if [[ -z "$ARTIFACT_VERSION" ]]; then
+  log_error "Could not find a SpongeVanilla build for Minecraft '${MC_VER}'."
+  exit 1
+fi
+
+VERSION_DETAIL=$(http_get "${API_BASE}/versions/${ARTIFACT_VERSION}" "application/json")
+DOWNLOAD_URL=$(jq -r '.assets[] | select(.classifier == "universal" and .extension == "jar") | .downloadUrl' <<< "$VERSION_DETAIL" | head -n 1)
+DOWNLOAD_SHA1=$(jq -r '.assets[] | select(.classifier == "universal" and .extension == "jar") | .sha1' <<< "$VERSION_DETAIL" | head -n 1)
+RESOLVED_MC=$(jq -r '.tags.minecraft // empty' <<< "$VERSION_DETAIL")
+[[ -z "$RESOLVED_MC" ]] && RESOLVED_MC="${ARTIFACT_VERSION%%-*}"
+
+if [[ -z "$DOWNLOAD_URL" ]]; then
+  log_error "Could not resolve SpongeVanilla universal JAR URL for ${ARTIFACT_VERSION}."
+  exit 1
+fi
+
+if [[ -f "server.jar" ]]; then
+  mv -f "server.jar" "server.jar.old"
+fi
+
+log_info "Downloading SpongeVanilla ${ARTIFACT_VERSION} (MC ${RESOLVED_MC})..."
+download_file_verified "$DOWNLOAD_URL" "${MAIN_DIR}/server/server.jar" "$DOWNLOAD_SHA1" "sha1"
+
+REQ_JAVA=$(recommend_java_version "sponge" "$RESOLVED_MC")
+ensure_java_runtime "$REQ_JAVA" true >/dev/null
+
+write_server_manifest \
+  "sponge" \
+  "$RESOLVED_MC" \
+  "$ARTIFACT_VERSION" \
+  "java" \
+  "$REQ_JAVA" \
+  "jar" \
+  "server.jar" \
+  "java -jar server.jar nogui" \
+  "server"
+
+log_success "SpongeVanilla ${ARTIFACT_VERSION} installed (Java ${REQ_JAVA} configured)."

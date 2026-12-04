@@ -1,0 +1,124 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+SCRIPT_DIR="$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+MAIN_DIR="$(cd -P "${SCRIPT_DIR}/.." && pwd)"
+export MAIN_DIR
+export MCSERVER_LOG_COMPONENT="install"
+
+# shellcheck source=lib/common.sh
+source "${MAIN_DIR}/lib/common.sh"
+# shellcheck source=lib/config.sh
+source "${MAIN_DIR}/lib/config.sh"
+# shellcheck source=lib/dependencies.sh
+source "${MAIN_DIR}/lib/dependencies.sh"
+# shellcheck source=lib/detection.sh
+source "${MAIN_DIR}/lib/detection.sh"
+
+trap cleanup_temp_paths EXIT
+
+load_mcserver_config || exit 1
+ensure_commands curl jq unzip || exit 1
+check_disk_space_mb 350 "$MAIN_DIR" || exit 1
+
+if [[ "$(detect_arch)" != "x64" ]]; then
+  log_error "Official Minecraft Bedrock Dedicated Server for Linux only provides x86_64 binaries (detected: $(uname -m))."
+  exit 1
+fi
+
+mkdir -p "${MAIN_DIR}/server"
+cd "${MAIN_DIR}/server"
+
+# -- EDIT HERE | DO NOT EDIT ABOVE -- #
+BEDROCK_VERSION="${BEDROCK_VERSION:-${MINECRAFT_VERSION:-latest}}"
+SERVERNAME="${SERVERNAME:-Bedrock Dedicated Server}"
+GAMEMODE="${GAMEMODE:-survival}"
+DIFFICULTY="${DIFFICULTY:-easy}"
+CHEATS="${CHEATS:-false}"
+# -- EDIT HERE | DO NOT EDIT BELOW -- #
+
+DOWNLOAD_URL=""
+RESOLVED_VER=""
+
+if [[ -z "$BEDROCK_VERSION" || "$BEDROCK_VERSION" == "latest" ]]; then
+  log_info "Fetching latest Bedrock Dedicated Server URL from Mojang API..."
+  LINKS_JSON=$(http_get "https://net-secondary.web.minecraft-services.net/api/v1.0/download/links" "application/json" 2>/dev/null || true)
+  if [[ -n "$LINKS_JSON" ]]; then
+    DOWNLOAD_URL=$(jq -r '.result.links[]? | select(.downloadType == "serverBedrockLinux") | .downloadUrl' <<< "$LINKS_JSON" | head -n 1)
+  fi
+
+  if [[ -z "$DOWNLOAD_URL" ]]; then
+    if [[ "${NON_INTERACTIVE:-false}" == "true" ]]; then
+      log_error "Could not fetch Bedrock Dedicated Server download URL from Mojang API."
+      exit 1
+    fi
+    log_warn "Could not auto-detect latest Bedrock version."
+    log_info "Check https://www.minecraft.net/en-us/download/server/bedrock (e.g., 1.26.66.1)"
+    read -rp "> Bedrock version: " BEDROCK_VERSION
+    [[ -n "$BEDROCK_VERSION" ]] || { log_error "No version provided."; exit 1; }
+    DOWNLOAD_URL="https://www.minecraft.net/bedrockdedicatedserver/bin-linux/bedrock-server-${BEDROCK_VERSION}.zip"
+    RESOLVED_VER="$BEDROCK_VERSION"
+  else
+    if [[ "$DOWNLOAD_URL" =~ bedrock-server-([0-9.]+)\.zip ]]; then
+      RESOLVED_VER="${BASH_REMATCH[1]}"
+    else
+      RESOLVED_VER="latest"
+    fi
+  fi
+else
+  RESOLVED_VER="$BEDROCK_VERSION"
+  DOWNLOAD_URL="https://www.minecraft.net/bedrockdedicatedserver/bin-linux/bedrock-server-${BEDROCK_VERSION}.zip"
+fi
+
+# Back up user config files before extracting over existing server/
+CFG_BACKUP_DIR=$(make_temp_dir "bedrock-cfg")
+HAD_SERVER_PROPS=false
+for cfg_file in server.properties permissions.json whitelist.json allowlist.json; do
+  if [[ -f "${MAIN_DIR}/server/${cfg_file}" ]]; then
+    cp -f "${MAIN_DIR}/server/${cfg_file}" "${CFG_BACKUP_DIR}/${cfg_file}"
+    [[ "$cfg_file" == "server.properties" ]] && HAD_SERVER_PROPS=true
+  fi
+done
+
+TMP_ZIP=$(make_temp_file "bedrock-server")
+log_info "Downloading Bedrock Dedicated Server (${RESOLVED_VER})..."
+download_file_verified "$DOWNLOAD_URL" "$TMP_ZIP"
+
+log_info "Extracting Bedrock Dedicated Server files..."
+safe_extract_zip "$TMP_ZIP" "${MAIN_DIR}/server"
+
+# Restore existing user config files
+for cfg_file in server.properties permissions.json whitelist.json allowlist.json; do
+  if [[ -f "${CFG_BACKUP_DIR}/${cfg_file}" ]]; then
+    cp -f "${CFG_BACKUP_DIR}/${cfg_file}" "${MAIN_DIR}/server/${cfg_file}"
+  fi
+done
+
+# Apply initial defaults only on fresh installation
+if [[ "$HAD_SERVER_PROPS" == "false" && -f "${MAIN_DIR}/server/server.properties" ]]; then
+  sed -i \
+    -e "s/^server-name=.*/server-name=${SERVERNAME//\//\\/}/" \
+    -e "s/^gamemode=.*/gamemode=${GAMEMODE}/" \
+    -e "s/^difficulty=.*/difficulty=${DIFFICULTY}/" \
+    -e "s/^allow-cheats=.*/allow-cheats=${CHEATS}/" \
+    "${MAIN_DIR}/server/server.properties" || true
+fi
+
+if [[ ! -f "${MAIN_DIR}/server/bedrock_server" ]]; then
+  log_error "bedrock_server binary missing after extraction."
+  exit 1
+fi
+chmod +x "${MAIN_DIR}/server/bedrock_server"
+
+write_server_manifest \
+  "vanilla_bedrock" \
+  "$RESOLVED_VER" \
+  "$RESOLVED_VER" \
+  "bedrock_native" \
+  "" \
+  "bedrock_bin" \
+  "bedrock_server" \
+  "./bedrock_server" \
+  "server"
+
+log_success "Vanilla Bedrock Dedicated Server (${RESOLVED_VER}) installed!"

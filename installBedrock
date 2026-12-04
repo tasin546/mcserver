@@ -1,0 +1,91 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+MAIN_DIR="$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+export MAIN_DIR
+export MCSERVER_LOG_COMPONENT="install"
+
+# shellcheck source=lib/common.sh
+source "${MAIN_DIR}/lib/common.sh"
+# shellcheck source=lib/config.sh
+source "${MAIN_DIR}/lib/config.sh"
+# shellcheck source=lib/dependencies.sh
+source "${MAIN_DIR}/lib/dependencies.sh"
+
+trap cleanup_temp_paths EXIT
+
+load_mcserver_config || exit 1
+ensure_commands screen wget unzip curl jq || exit 1
+
+CLI_TYPE=""
+while (( $# > 0 )); do
+  case "$1" in
+    --type) CLI_TYPE="${2:-}"; shift 2 ;;
+    *) log_error "Unknown option in installBedrock: $1"; exit 1 ;;
+  esac
+done
+
+run_bedrock_installer() {
+  local script_name="$1"
+  local script_path="${MAIN_DIR}/BedrockInstallScripts/${script_name}"
+  if [[ ! -f "$script_path" ]]; then
+    log_error "Installer script missing: $script_path"
+    return 1
+  fi
+  chmod +x "$script_path"
+  "$script_path"
+}
+
+mkdir -p "${MAIN_DIR}/server"
+
+if [[ -n "$CLI_TYPE" ]]; then
+  case "$CLI_TYPE" in
+    vanilla_bedrock) run_bedrock_installer "VanillaInstall" ;;
+    powernukkitx)    run_bedrock_installer "NukkitInstall" ;;
+    pocketmine)      run_bedrock_installer "PocketmineInstall" ;;
+    *)
+      log_error "Unsupported Bedrock server type: '$CLI_TYPE'"
+      exit 1
+      ;;
+  esac
+else
+  printf '\n-- Pick the Bedrock server type to install: --\n'
+  printf '  [1] Vanilla Bedrock Dedicated Server (Official Mojang native binary)\n'
+  printf '  [2] PowerNukkitX                     (Java-based Bedrock server with plugin API)\n'
+  printf '  [3] PocketMine-MP                    (PHP-based Bedrock server with plugin API)\n\n'
+
+  while true; do
+    read -rp "Enter choice [1-3]: " choice
+    case "${choice:-1}" in
+      1) run_bedrock_installer "VanillaInstall" && break ;;
+      2) run_bedrock_installer "NukkitInstall" && break ;;
+      3) run_bedrock_installer "PocketmineInstall" && break ;;
+      *) log_error "Invalid choice '$choice'. Please enter 1-3." ;;
+    esac
+  done
+fi
+
+if [[ "${SKIP_PLAYIT:-false}" != "true" && "${PLAYIT_ENABLED:-true}" == "true" ]]; then
+  if ! install_playit_ppa; then
+    log_warn "Playit.gg installation failed. Try manually: https://playit.gg/download/linux"
+  fi
+fi
+
+if [[ "${NON_INTERACTIVE:-false}" != "true" ]]; then
+  printf '\n-- Do you want to start the server now? --\n  [1] Yes\n  [2] No\n\n'
+  while true; do
+    read -rp "Enter choice [1-2]: " start_now
+    case "${start_now:-2}" in
+      1)
+        exec "${MAIN_DIR}/startserver"
+        ;;
+      2)
+        log_info "You can start the server later with ./startserver or ./mcserver start"
+        break
+        ;;
+      *)
+        log_error "Invalid choice. Enter 1 or 2."
+        ;;
+    esac
+  done
+fi

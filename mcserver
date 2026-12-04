@@ -1,0 +1,89 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+MAIN_DIR="$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+export MAIN_DIR
+export MCSERVER_LOG_COMPONENT="manager"
+
+# shellcheck source=lib/common.sh
+source "${MAIN_DIR}/lib/common.sh"
+# shellcheck source=lib/config.sh
+source "${MAIN_DIR}/lib/config.sh"
+# shellcheck source=lib/process.sh
+source "${MAIN_DIR}/lib/process.sh"
+# shellcheck source=lib/backup.sh
+source "${MAIN_DIR}/lib/backup.sh"
+# shellcheck source=lib/lifecycle.sh
+source "${MAIN_DIR}/lib/lifecycle.sh"
+
+MCSERVER_VERSION="4.0.0"
+
+show_usage() {
+  cat <<'EOF'
+mcserverV4 — Minecraft Cloud Server Toolkit
+
+Usage: ./mcserver <command> [options]
+
+Commands:
+  install [opts]     Install Java or Bedrock server + dependencies
+  start              Start server, Playit tunnel, and keep-alive heartbeat
+  stop               Gracefully stop all running mcserverV4 services
+  restart            Gracefully stop and restart services
+  status             Show server state, runtime, memory, screens, and crashes
+  backup [opts]      Create verified world backup (--dir, --retention)
+  update [opts]      Safely update toolkit scripts (--repo, --ref, --check)
+  uninstall [opts]   Remove server/runtimes safely (--remove-server, --remove-runtimes, --all, --yes)
+  config             Validate and print effective configuration
+  version            Show toolkit version
+  help               Show this help message
+EOF
+}
+
+cmd="${1:-help}"
+shift || true
+
+case "$cmd" in
+  install)
+    exec "${MAIN_DIR}/install" "$@"
+    ;;
+  start)
+    exec "${MAIN_DIR}/startserver" "$@"
+    ;;
+  stop)
+    exec "${MAIN_DIR}/stopserver" "$@"
+    ;;
+  restart)
+    stop_all_services
+    exec "${MAIN_DIR}/startserver" "$@"
+    ;;
+  status)
+    print_server_status
+    ;;
+  backup)
+    run_backup "$@"
+    ;;
+  update)
+    run_toolkit_update "$@"
+    ;;
+  uninstall)
+    run_uninstall "$@"
+    ;;
+  config)
+    load_mcserver_config
+    printf 'Effective configuration (%s/config/server.conf):\n' "$MAIN_DIR"
+    for k in "${_MCSERVER_CONFIG_KEYS[@]}"; do
+      printf '  %s=%s\n' "$k" "${!k}"
+    done
+    ;;
+  version|--version|-v)
+    printf 'mcserverV4 %s\n' "$MCSERVER_VERSION"
+    ;;
+  help|--help|-h)
+    show_usage
+    ;;
+  *)
+    log_error "Unknown command: '$cmd'"
+    show_usage
+    exit 1
+    ;;
+esac

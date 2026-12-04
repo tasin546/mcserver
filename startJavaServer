@@ -1,0 +1,111 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+MAIN_DIR="$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+export MAIN_DIR
+export MCSERVER_LOG_COMPONENT="server"
+
+# shellcheck source=lib/common.sh
+source "${MAIN_DIR}/lib/common.sh"
+# shellcheck source=lib/config.sh
+source "${MAIN_DIR}/lib/config.sh"
+# shellcheck source=lib/runtime.sh
+source "${MAIN_DIR}/lib/runtime.sh"
+# shellcheck source=lib/detection.sh
+source "${MAIN_DIR}/lib/detection.sh"
+# shellcheck source=lib/process.sh
+source "${MAIN_DIR}/lib/process.sh"
+
+ensure_pid_dir
+load_mcserver_config || exit 1
+detect_installed_server || exit 1
+
+if ! is_java_runtime_server "$DETECTED_RUNTIME_TYPE"; then
+  log_error "Detected server '${DETECTED_SERVER_TYPE}' uses runtime '${DETECTED_RUNTIME_TYPE}', not Java."
+  exit 1
+fi
+
+preflight_runtime_check || exit 1
+
+printf '%s\n' "$$" > "${PID_DIR}/supervisor.pid"
+CHILD_PID=""
+
+cleanup_supervisor() {
+  if [[ -n "$CHILD_PID" ]] && kill -0 "$CHILD_PID" 2>/dev/null; then
+    kill -TERM "$CHILD_PID" 2>/dev/null || true
+    wait "$CHILD_PID" 2>/dev/null || true
+  fi
+  rm -f "${PID_DIR}/server.pid" "${PID_DIR}/supervisor.pid" "${PID_DIR}/server.started_at"
+}
+trap cleanup_supervisor EXIT INT TERM
+
+read -r XMS_MB XMX_MB <<< "$(calculate_jvm_memory)"
+declare -a JVM_FLAGS=()
+build_jvm_flags_array JVM_FLAGS "$RESOLVED_JAVA_MAJOR" "$XMS_MB" "$XMX_MB"
+
+cd "$DETECTED_SERVER_DIR"
+
+CRASH_COUNT=0
+MAX_CRASHES="${RESTART_LIMIT:-5}"
+BASE_DELAY="${RESTART_DELAY:-10}"
+MAX_DELAY="${RESTART_MAX_DELAY:-120}"
+STABLE_UPTIME="${STABLE_UPTIME_SECONDS:-60}"
+SERVER_LOG="${MAIN_DIR}/logs/server.log"
+
+log_info "Starting ${DETECTED_SERVER_TYPE} with Java ${RESOLVED_JAVA_MAJOR} (${RESOLVED_JAVA_BIN}), Xms=${XMS_MB}M, Xmx=${XMX_MB}M"
+
+while true; do
+  if [[ -f "$STOP_SENTINEL" ]]; then
+    log_info "Stop sentinel detected; exiting Java server supervisor."
+    break
+  fi
+
+  START_TS=$(printf '%(%s)T' -1)
+  printf '%s\n' "$START_TS" > "${PID_DIR}/server.started_at"
+
+  set +e
+  if [[ "$DETECTED_STARTUP_MODE" == "forge_run" && -f "${DETECTED_SERVER_DIR}/run.sh" ]]; then
+    MCSERVER_JAVA_BIN="$RESOLVED_JAVA_BIN" bash "${DETECTED_SERVER_DIR}/run.sh" -nogui \
+      > >(tee -a "$SERVER_LOG") 2>&1 &
+    CHILD_PID=$!
+  else
+    declare -a cmd_args=("$RESOLVED_JAVA_BIN" "${JVM_FLAGS[@]}" "-jar" "$DETECTED_SERVER_ENTRY")
+    if ! is_proxy_server_type "$DETECTED_SERVER_TYPE" && [[ "$DETECTED_SERVER_TYPE" != "powernukkitx" ]]; then
+      cmd_args+=("nogui")
+    fi
+    "${cmd_args[@]}" > >(tee -a "$SERVER_LOG") 2>&1 &
+    CHILD_PID=$!
+  fi
+
+  printf '%s\n' "$CHILD_PID" > "${PID_DIR}/server.pid"
+  wait "$CHILD_PID"
+  EXIT_CODE=$?
+  set -e
+
+  CHILD_PID=""
+  rm -f "${PID_DIR}/server.pid" "${PID_DIR}/server.started_at"
+
+  END_TS=$(printf '%(%s)T' -1)
+  RUN_DURATION=$(( END_TS - START_TS ))
+
+  if [[ -f "$STOP_SENTINEL" ]]; then
+    log_info "Java server stopped gracefully via stopserver."
+    break
+  fi
+
+  if (( RUN_DURATION >= STABLE_UPTIME )); then
+    CRASH_COUNT=0
+  fi
+
+  CRASH_COUNT=$(( CRASH_COUNT + 1 ))
+  record_crash_event "Java server (${DETECTED_SERVER_TYPE}) exited with code ${EXIT_CODE} after ${RUN_DURATION}s (crash #${CRASH_COUNT}/${MAX_CRASHES})."
+
+  if (( CRASH_COUNT >= MAX_CRASHES )); then
+    record_crash_event "Crash limit (${MAX_CRASHES}) reached. Halting auto-restart; inspect logs/server.log."
+    exit 1
+  fi
+
+  DELAY=$(calculate_backoff_delay "$CRASH_COUNT" "$BASE_DELAY" "$MAX_DELAY")
+  log_warn "Restarting ${DETECTED_SERVER_TYPE} in ${DELAY}s..."
+  sleep "$DELAY"
+done

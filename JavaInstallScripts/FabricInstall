@@ -1,0 +1,98 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+SCRIPT_DIR="$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+MAIN_DIR="$(cd -P "${SCRIPT_DIR}/.." && pwd)"
+export MAIN_DIR
+export MCSERVER_LOG_COMPONENT="install"
+
+# shellcheck source=lib/common.sh
+source "${MAIN_DIR}/lib/common.sh"
+# shellcheck source=lib/config.sh
+source "${MAIN_DIR}/lib/config.sh"
+# shellcheck source=lib/dependencies.sh
+source "${MAIN_DIR}/lib/dependencies.sh"
+# shellcheck source=lib/runtime.sh
+source "${MAIN_DIR}/lib/runtime.sh"
+# shellcheck source=lib/detection.sh
+source "${MAIN_DIR}/lib/detection.sh"
+
+trap cleanup_temp_paths EXIT
+
+load_mcserver_config || exit 1
+ensure_commands curl jq || exit 1
+check_disk_space_mb 350 "$MAIN_DIR" || exit 1
+
+mkdir -p "${MAIN_DIR}/server" "${MAIN_DIR}/logs"
+cd "${MAIN_DIR}/server"
+
+# -- EDIT HERE | DO NOT EDIT ABOVE -- #
+SERVER_JARFILE="server.jar"
+FABRIC_VERSION="${FABRIC_VERSION:-latest}"
+# -- EDIT HERE | DO NOT EDIT BELOW -- #
+
+MC_VER="${FABRIC_MC_VERSION:-${MINECRAFT_VERSION:-}}"
+if [[ -z "$MC_VER" && "${NON_INTERACTIVE:-false}" != "true" ]]; then
+  printf '\nAvailable Fabric game versions: https://meta.fabricmc.net/v2/versions/game\n'
+  read -rp "> Enter Minecraft version (Enter for latest, or 'snapshot'): " MC_VER
+fi
+[[ -z "$MC_VER" ]] && MC_VER="latest"
+
+if [[ "$MC_VER" == "latest" ]]; then
+  MC_VER=$(http_get "https://meta.fabricmc.net/v2/versions/game" "application/json" | jq -r '.[] | select(.stable == true) | .version' | head -n 1)
+elif [[ "$MC_VER" == "snapshot" ]]; then
+  MC_VER=$(http_get "https://meta.fabricmc.net/v2/versions/game" "application/json" | jq -r '.[] | select(.stable == false) | .version' | head -n 1)
+fi
+
+if [[ -z "$MC_VER" ]]; then
+  log_error "Failed to resolve Minecraft version for Fabric."
+  exit 1
+fi
+
+if [[ -z "$FABRIC_VERSION" || "$FABRIC_VERSION" == "latest" ]]; then
+  FABRIC_VERSION=$(http_get "https://meta.fabricmc.net/v2/versions/installer" "application/json" | jq -r '.[0].version // empty')
+fi
+if [[ -z "$FABRIC_VERSION" ]]; then
+  log_error "Failed to resolve Fabric installer version."
+  exit 1
+fi
+
+REQ_JAVA=$(recommend_java_version "fabric" "$MC_VER")
+JAVA_BIN=$(ensure_java_runtime "$REQ_JAVA" true)
+
+INSTALLER_URL="https://maven.fabricmc.net/net/fabricmc/fabric-installer/${FABRIC_VERSION}/fabric-installer-${FABRIC_VERSION}.jar"
+INSTALLER_JAR="${MAIN_DIR}/server/fabric-installer.jar"
+
+log_info "Downloading Fabric installer ${FABRIC_VERSION}..."
+download_file_verified "$INSTALLER_URL" "$INSTALLER_JAR"
+
+log_info "Running Fabric server installer for MC ${MC_VER} using Java ${REQ_JAVA}..."
+if ! "$JAVA_BIN" -jar "$INSTALLER_JAR" server -mcversion "$MC_VER" -downloadMinecraft >> "${MAIN_DIR}/logs/install.log" 2>&1; then
+  log_error "Fabric installer failed. Check logs/install.log for details."
+  rm -f "$INSTALLER_JAR"
+  exit 1
+fi
+rm -f "$INSTALLER_JAR"
+
+ENTRY_JAR="fabric-server-launch.jar"
+if [[ ! -f "${MAIN_DIR}/server/${ENTRY_JAR}" ]]; then
+  if [[ -f "${MAIN_DIR}/server/${SERVER_JARFILE}" ]]; then
+    ENTRY_JAR="$SERVER_JARFILE"
+  else
+    log_error "Fabric installation finished but no launch JAR was found."
+    exit 1
+  fi
+fi
+
+write_server_manifest \
+  "fabric" \
+  "$MC_VER" \
+  "installer-${FABRIC_VERSION}" \
+  "java" \
+  "$REQ_JAVA" \
+  "jar" \
+  "$ENTRY_JAR" \
+  "java -jar ${ENTRY_JAR} nogui" \
+  "server"
+
+log_success "Fabric ${MC_VER} installed (entry: ${ENTRY_JAR}, Java ${REQ_JAVA})."

@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+MAIN_DIR="$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+export MAIN_DIR
+export MCSERVER_LOG_COMPONENT="manager"
+
+# shellcheck source=lib/common.sh
+source "${MAIN_DIR}/lib/common.sh"
+# shellcheck source=lib/process.sh
+source "${MAIN_DIR}/lib/process.sh"
+
+start_all_services
+
+printf '\n==========================================\n'
+printf '  Server launch complete!\n'
+printf '==========================================\n'
+printf '  ./mcserver status       -> View status\n'
+printf '  screen -r server        -> Server console\n'
+printf '  screen -r playit        -> Playit tunnel URL\n'
+printf '  screen -r afk           -> Keep-alive log\n'
+printf '  Ctrl+A then D           -> Detach screen\n'
+printf '  ./stopserver            -> Stop server\n'
+printf '  ./backup                -> Backup world\n\n'

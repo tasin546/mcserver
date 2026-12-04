@@ -1,0 +1,84 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+SCRIPT_DIR="$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+MAIN_DIR="$(cd -P "${SCRIPT_DIR}/.." && pwd)"
+export MAIN_DIR
+export MCSERVER_LOG_COMPONENT="install"
+
+# shellcheck source=lib/common.sh
+source "${MAIN_DIR}/lib/common.sh"
+# shellcheck source=lib/config.sh
+source "${MAIN_DIR}/lib/config.sh"
+# shellcheck source=lib/dependencies.sh
+source "${MAIN_DIR}/lib/dependencies.sh"
+# shellcheck source=lib/runtime.sh
+source "${MAIN_DIR}/lib/runtime.sh"
+# shellcheck source=lib/detection.sh
+source "${MAIN_DIR}/lib/detection.sh"
+
+trap cleanup_temp_paths EXIT
+
+load_mcserver_config || exit 1
+ensure_commands curl jq || exit 1
+check_disk_space_mb 400 "$MAIN_DIR" || exit 1
+
+mkdir -p "${MAIN_DIR}/server"
+cd "${MAIN_DIR}/server"
+
+# -- EDIT HERE | DO NOT EDIT ABOVE -- #
+SERVER_JARFILE="server.jar"
+NUKKIT_VERSION="${NUKKIT_VERSION:-${MINECRAFT_VERSION:-latest}}"
+DL_PATH="${DL_PATH:-}"
+# -- EDIT HERE | DO NOT EDIT BELOW -- #
+
+GITHUB_REPO="PowerNukkitX/PowerNukkitX"
+RESOLVED_TAG="$NUKKIT_VERSION"
+DOWNLOAD_URL=""
+
+if [[ -n "$DL_PATH" ]]; then
+  DOWNLOAD_URL="$DL_PATH"
+else
+  log_info "Resolving PowerNukkitX (${NUKKIT_VERSION}) release..."
+  if ! result=$(github_resolve_release_asset "$GITHUB_REPO" "$NUKKIT_VERSION" '\.jar$'); then
+    if [[ "$NUKKIT_VERSION" != "latest" ]]; then
+      log_warn "PowerNukkitX version '${NUKKIT_VERSION}' not found; falling back to latest..."
+      result=$(github_resolve_release_asset "$GITHUB_REPO" "latest" '\.jar$') || true
+    fi
+  fi
+  if [[ -z "${result:-}" ]]; then
+    log_error "Could not resolve PowerNukkitX release asset from https://github.com/${GITHUB_REPO}/releases"
+    exit 1
+  fi
+  RESOLVED_TAG="${result%%|*}"
+  DOWNLOAD_URL="${result#*|}"
+fi
+
+if [[ -f "$SERVER_JARFILE" ]]; then
+  mv -f "$SERVER_JARFILE" "${SERVER_JARFILE}.old"
+fi
+
+log_info "Downloading PowerNukkitX (${RESOLVED_TAG})..."
+download_file_verified "$DOWNLOAD_URL" "${MAIN_DIR}/server/${SERVER_JARFILE}"
+
+# PowerNukkitX 3.x is a Java server and requires Java 21
+REQ_JAVA=$(recommend_java_version "powernukkitx" "$RESOLVED_TAG")
+ensure_java_runtime "$REQ_JAVA" true >/dev/null
+
+# Ensure marker/config presence when starting fresh (PNX generates full defaults on first boot)
+if [[ ! -f "${MAIN_DIR}/server/nukkit.yml" ]]; then
+  printf '# Auto-created by mcserverV4; PowerNukkitX will populate defaults on startup.\n' > "${MAIN_DIR}/server/nukkit.yml"
+fi
+
+write_server_manifest \
+  "powernukkitx" \
+  "bedrock" \
+  "$RESOLVED_TAG" \
+  "java" \
+  "$REQ_JAVA" \
+  "jar" \
+  "$SERVER_JARFILE" \
+  "java -jar ${SERVER_JARFILE}" \
+  "server"
+
+log_success "PowerNukkitX (${RESOLVED_TAG}) installed with Java ${REQ_JAVA}!"

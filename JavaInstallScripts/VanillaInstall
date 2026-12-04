@@ -1,0 +1,98 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+SCRIPT_DIR="$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+MAIN_DIR="$(cd -P "${SCRIPT_DIR}/.." && pwd)"
+export MAIN_DIR
+export MCSERVER_LOG_COMPONENT="install"
+
+# shellcheck source=lib/common.sh
+source "${MAIN_DIR}/lib/common.sh"
+# shellcheck source=lib/config.sh
+source "${MAIN_DIR}/lib/config.sh"
+# shellcheck source=lib/dependencies.sh
+source "${MAIN_DIR}/lib/dependencies.sh"
+# shellcheck source=lib/runtime.sh
+source "${MAIN_DIR}/lib/runtime.sh"
+# shellcheck source=lib/detection.sh
+source "${MAIN_DIR}/lib/detection.sh"
+
+trap cleanup_temp_paths EXIT
+
+load_mcserver_config || exit 1
+ensure_commands curl jq || exit 1
+check_disk_space_mb 300 "$MAIN_DIR" || exit 1
+
+mkdir -p "${MAIN_DIR}/server"
+cd "${MAIN_DIR}/server"
+
+# -- EDIT HERE | DO NOT EDIT ABOVE -- #
+VANILLA_VERSION="${VANILLA_VERSION:-${MINECRAFT_VERSION:-}}"
+# -- EDIT HERE | DO NOT EDIT BELOW -- #
+
+MANIFEST_URL_INDEX="https://launchermeta.mojang.com/mc/game/version_manifest_v2.json"
+log_info "Fetching Mojang version manifest..."
+MANIFEST_JSON=$(http_get "$MANIFEST_URL_INDEX" "application/json")
+
+LATEST_VERSION=$(jq -r '.latest.release // empty' <<< "$MANIFEST_JSON")
+LATEST_SNAPSHOT=$(jq -r '.latest.snapshot // empty' <<< "$MANIFEST_JSON")
+
+if [[ -z "$VANILLA_VERSION" ]]; then
+  if [[ "${NON_INTERACTIVE:-false}" == "true" ]]; then
+    VANILLA_VERSION="latest"
+  else
+    printf '\nLatest release : %s\nLatest snapshot: %s\n\n' "$LATEST_VERSION" "$LATEST_SNAPSHOT"
+    read -rp "> Enter Minecraft version (Enter for 'latest', or 'snapshot'): " VANILLA_VERSION
+  fi
+fi
+
+case "${VANILLA_VERSION:-latest}" in
+  ""|latest)
+    TARGET_VERSION="$LATEST_VERSION"
+    ;;
+  snapshot)
+    TARGET_VERSION="$LATEST_SNAPSHOT"
+    ;;
+  *)
+    TARGET_VERSION="$VANILLA_VERSION"
+    ;;
+esac
+
+VERSION_META_URL=$(jq -r --arg v "$TARGET_VERSION" '.versions[] | select(.id == $v) | .url' <<< "$MANIFEST_JSON" | head -n 1)
+if [[ -z "$VERSION_META_URL" ]]; then
+  log_error "Minecraft version '${TARGET_VERSION}' not found in Mojang manifest."
+  exit 1
+fi
+
+log_info "Fetching metadata for Vanilla ${TARGET_VERSION}..."
+VERSION_JSON=$(http_get "$VERSION_META_URL" "application/json")
+DOWNLOAD_URL=$(jq -r '.downloads.server.url // empty' <<< "$VERSION_JSON")
+DOWNLOAD_SHA1=$(jq -r '.downloads.server.sha1 // empty' <<< "$VERSION_JSON")
+
+if [[ -z "$DOWNLOAD_URL" ]]; then
+  log_error "Server JAR download URL not found for version '${TARGET_VERSION}'."
+  exit 1
+fi
+
+if [[ -f "server.jar" ]]; then
+  cp -f "server.jar" "server.jar.old"
+fi
+
+log_info "Downloading Vanilla ${TARGET_VERSION} server.jar..."
+download_file_verified "$DOWNLOAD_URL" "${MAIN_DIR}/server/server.jar" "$DOWNLOAD_SHA1" "sha1"
+
+REQ_JAVA=$(recommend_java_version "vanilla_java" "$TARGET_VERSION")
+ensure_java_runtime "$REQ_JAVA" true >/dev/null
+
+write_server_manifest \
+  "vanilla_java" \
+  "$TARGET_VERSION" \
+  "$TARGET_VERSION" \
+  "java" \
+  "$REQ_JAVA" \
+  "jar" \
+  "server.jar" \
+  "java -jar server.jar nogui" \
+  "server"
+
+log_success "Vanilla ${TARGET_VERSION} installed (Java ${REQ_JAVA} configured)."

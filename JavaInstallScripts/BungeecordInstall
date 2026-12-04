@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+SCRIPT_DIR="$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+MAIN_DIR="$(cd -P "${SCRIPT_DIR}/.." && pwd)"
+export MAIN_DIR
+export MCSERVER_LOG_COMPONENT="install"
+
+# shellcheck source=lib/common.sh
+source "${MAIN_DIR}/lib/common.sh"
+# shellcheck source=lib/config.sh
+source "${MAIN_DIR}/lib/config.sh"
+# shellcheck source=lib/dependencies.sh
+source "${MAIN_DIR}/lib/dependencies.sh"
+# shellcheck source=lib/runtime.sh
+source "${MAIN_DIR}/lib/runtime.sh"
+# shellcheck source=lib/detection.sh
+source "${MAIN_DIR}/lib/detection.sh"
+
+trap cleanup_temp_paths EXIT
+
+load_mcserver_config || exit 1
+ensure_commands curl || exit 1
+check_disk_space_mb 200 "$MAIN_DIR" || exit 1
+
+mkdir -p "${MAIN_DIR}/server"
+cd "${MAIN_DIR}/server"
+
+# -- EDIT HERE | DO NOT EDIT ABOVE -- #
+BUILD_URL="${BUILD_URL:-https://ci.md-5.net/job/BungeeCord/lastSuccessfulBuild/artifact/bootstrap/target/BungeeCord.jar}"
+# -- EDIT HERE | DO NOT EDIT BELOW -- #
+
+if [[ -f "server.jar" ]]; then
+  mv -f "server.jar" "server.jar.old"
+fi
+
+log_info "Downloading latest BungeeCord..."
+download_file_verified "$BUILD_URL" "${MAIN_DIR}/server/server.jar"
+
+REQ_JAVA=$(recommend_java_version "bungeecord" "latest")
+ensure_java_runtime "$REQ_JAVA" true >/dev/null
+
+write_server_manifest \
+  "bungeecord" \
+  "proxy" \
+  "latest" \
+  "java" \
+  "$REQ_JAVA" \
+  "jar" \
+  "server.jar" \
+  "java -jar server.jar" \
+  "server"
+
+log_success "BungeeCord installed (Java ${REQ_JAVA} configured). Configure config.yml before starting."

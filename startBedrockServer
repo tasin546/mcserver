@@ -30,11 +30,15 @@ preflight_runtime_check || exit 1
 printf '%s\n' "$$" > "${PID_DIR}/supervisor.pid"
 CHILD_PID=""
 
+# Preserve original stdin (e.g. GNU Screen PTY) across background '&' launches
+exec 3<&0
+
 cleanup_supervisor() {
   if [[ -n "$CHILD_PID" ]] && kill -0 "$CHILD_PID" 2>/dev/null; then
     kill -TERM "$CHILD_PID" 2>/dev/null || true
     wait "$CHILD_PID" 2>/dev/null || true
   fi
+  exec 3<&- 2>/dev/null || true
   rm -f "${PID_DIR}/server.pid" "${PID_DIR}/supervisor.pid" "${PID_DIR}/server.started_at"
 }
 trap cleanup_supervisor EXIT INT TERM
@@ -62,11 +66,11 @@ while true; do
   set +e
   if [[ "$DETECTED_RUNTIME_TYPE" == "bedrock_native" ]]; then
     chmod +x "./${DETECTED_SERVER_ENTRY:-bedrock_server}" 2>/dev/null || true
-    LD_LIBRARY_PATH="." "./${DETECTED_SERVER_ENTRY:-bedrock_server}" > >(tee -a "$SERVER_LOG") 2>&1 &
+    LD_LIBRARY_PATH="." "./${DETECTED_SERVER_ENTRY:-bedrock_server}" <&3 3<&- > >(tee -a "$SERVER_LOG") 2>&1 &
     CHILD_PID=$!
   else
     # PocketMine-MP via validated PHP binary
-    PHPRC="" "$RESOLVED_PHP_BIN" "$DETECTED_SERVER_ENTRY" --no-wizard > >(tee -a "$SERVER_LOG") 2>&1 &
+    PHPRC="" "$RESOLVED_PHP_BIN" "$DETECTED_SERVER_ENTRY" --no-wizard <&3 3<&- > >(tee -a "$SERVER_LOG") 2>&1 &
     CHILD_PID=$!
   fi
 

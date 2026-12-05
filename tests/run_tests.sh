@@ -476,6 +476,134 @@ test_process_supervision_and_crash_recovery() {
 }
 
 # ---------------------------------------------------------------------------
+# 7b. Interactive PTY console stdin forwarding (screen -r server commands)
+# ---------------------------------------------------------------------------
+test_interactive_pty_console_stdin() {
+  local sb
+  sb=$(create_sandbox)
+  trap 'rm -rf "$sb"' RETURN
+
+  # Mock java that reads commands from stdin and echoes/exits on 'stop'
+  mkdir -p "${sb}/bin/java_bins/21/bin" "${sb}/server"
+  cat > "${sb}/bin/java_bins/21/bin/java" <<'EOF'
+#!/usr/bin/env bash
+if [[ "${1:-}" == "-version" ]]; then
+  echo 'openjdk version "21.0.5" 2026-10-01' >&2
+  exit 0
+fi
+echo "READY_JAVA"
+while IFS= read -r line; do
+  line="${line%$'\r'}"
+  echo "CMD_RX:${line}"
+  if [[ "$line" == "stop" ]]; then
+    exit 0
+  fi
+done
+EOF
+  chmod +x "${sb}/bin/java_bins/21/bin/java"
+  touch "${sb}/server/server.jar"
+
+  (
+    export MAIN_DIR="$sb"
+    source "${sb}/lib/detection.sh"
+    write_server_manifest "paper" "1.21.11" "1.21.11-1" "java" "21" "jar" "server.jar" "java -jar server.jar nogui" "server"
+  )
+
+  # Run startJavaServer inside a real PTY, send '/help', 'say hi', and 'stop'
+  python3 - "$sb" <<'PY'
+import os, pty, subprocess, sys, time
+
+sb = sys.argv[1]
+master, slave = pty.openpty()
+env = os.environ.copy()
+env["PATH"] = f"{sb}/mock_bin:/usr/bin:/bin"
+proc = subprocess.Popen(
+    [f"{sb}/startJavaServer"],
+    stdin=slave, stdout=slave, stderr=slave, env=env, close_fds=True
+)
+os.close(slave)
+
+# Wait for READY_JAVA in logs/server.log
+log_path = f"{sb}/logs/server.log"
+for _ in range(40):
+    if os.path.exists(log_path) and "READY_JAVA" in open(log_path).read():
+        break
+    time.sleep(0.1)
+
+os.write(master, b"/help\n")
+time.sleep(0.15)
+os.write(master, b"say hi\n")
+time.sleep(0.15)
+# Create sentinel before sending 'stop' so supervisor exits cleanly after java exits
+open(f"{sb}/.stop_requested", "w").close()
+os.write(master, b"stop\n")
+
+proc.wait(timeout=10)
+os.close(master)
+assert proc.returncode == 0, f"Expected exit 0, got {proc.returncode}"
+PY
+
+  local srv_log
+  srv_log=$(<"${sb}/logs/server.log")
+  assert_contains "$srv_log" "CMD_RX:/help" "Java console received /help via PTY stdin"
+  assert_contains "$srv_log" "CMD_RX:say hi" "Java console received say hi via PTY stdin"
+  assert_contains "$srv_log" "CMD_RX:stop" "Java console received stop via PTY stdin"
+
+  # Also verify Bedrock native binary stdin forwarding via startBedrockServer
+  rm -f "${sb}/logs/server.log" "${sb}/.stop_requested"
+  cat > "${sb}/server/bedrock_server" <<'EOF'
+#!/usr/bin/env bash
+echo "READY_BEDROCK"
+while IFS= read -r line; do
+  line="${line%$'\r'}"
+  echo "BDS_RX:${line}"
+  if [[ "$line" == "stop" ]]; then
+    exit 0
+  fi
+done
+EOF
+  chmod +x "${sb}/server/bedrock_server"
+  (
+    export MAIN_DIR="$sb"
+    source "${sb}/lib/detection.sh"
+    write_server_manifest "vanilla_bedrock" "1.26.66.1" "1.26.66.1" "bedrock_native" "" "bedrock_bin" "bedrock_server" "./bedrock_server" "server"
+  )
+
+  python3 - "$sb" <<'PY'
+import os, pty, subprocess, sys, time
+
+sb = sys.argv[1]
+master, slave = pty.openpty()
+env = os.environ.copy()
+env["PATH"] = f"{sb}/mock_bin:/usr/bin:/bin"
+proc = subprocess.Popen(
+    [f"{sb}/startBedrockServer"],
+    stdin=slave, stdout=slave, stderr=slave, env=env, close_fds=True
+)
+os.close(slave)
+
+log_path = f"{sb}/logs/server.log"
+for _ in range(40):
+    if os.path.exists(log_path) and "READY_BEDROCK" in open(log_path).read():
+        break
+    time.sleep(0.1)
+
+os.write(master, b"list\n")
+time.sleep(0.15)
+open(f"{sb}/.stop_requested", "w").close()
+os.write(master, b"stop\n")
+
+proc.wait(timeout=10)
+os.close(master)
+assert proc.returncode == 0, f"Expected exit 0, got {proc.returncode}"
+PY
+
+  srv_log=$(<"${sb}/logs/server.log")
+  assert_contains "$srv_log" "BDS_RX:list" "Bedrock console received list via PTY stdin"
+  assert_contains "$srv_log" "BDS_RX:stop" "Bedrock console received stop via PTY stdin"
+}
+
+# ---------------------------------------------------------------------------
 # 8. Backup creation, live save coordination, integrity & retention
 # ---------------------------------------------------------------------------
 test_backup_integrity_and_retention() {
@@ -718,6 +846,7 @@ run_test "Checksum verification & tar path-traversal guard" test_checksum_and_ar
 run_test "Mocked installers (Paper/Forge/PNX/PMMP/Bedrock)" test_mocked_installers_and_forge_bundled_java
 run_test "Cloud Shell memory & PocketMine PHP launch" test_cloud_shell_memory_and_bedrock_php_launch
 run_test "Process supervision, crash backoff & graceful stop" test_process_supervision_and_crash_recovery
+run_test "Interactive PTY console stdin forwarding" test_interactive_pty_console_stdin
 run_test "Backup live coordination, integrity & retention" test_backup_integrity_and_retention
 run_test "Update preservation & granular uninstall" test_update_preservation_and_uninstall
 run_test "Failed update & permission error handling" test_failed_update_and_permissions

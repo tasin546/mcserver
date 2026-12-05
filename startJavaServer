@@ -30,11 +30,15 @@ preflight_runtime_check || exit 1
 printf '%s\n' "$$" > "${PID_DIR}/supervisor.pid"
 CHILD_PID=""
 
+# Preserve original stdin (e.g. GNU Screen PTY) across background '&' launches
+exec 3<&0
+
 cleanup_supervisor() {
   if [[ -n "$CHILD_PID" ]] && kill -0 "$CHILD_PID" 2>/dev/null; then
     kill -TERM "$CHILD_PID" 2>/dev/null || true
     wait "$CHILD_PID" 2>/dev/null || true
   fi
+  exec 3<&- 2>/dev/null || true
   rm -f "${PID_DIR}/server.pid" "${PID_DIR}/supervisor.pid" "${PID_DIR}/server.started_at"
 }
 trap cleanup_supervisor EXIT INT TERM
@@ -66,14 +70,14 @@ while true; do
   set +e
   if [[ "$DETECTED_STARTUP_MODE" == "forge_run" && -f "${DETECTED_SERVER_DIR}/run.sh" ]]; then
     MCSERVER_JAVA_BIN="$RESOLVED_JAVA_BIN" bash "${DETECTED_SERVER_DIR}/run.sh" -nogui \
-      > >(tee -a "$SERVER_LOG") 2>&1 &
+      <&3 3<&- > >(tee -a "$SERVER_LOG") 2>&1 &
     CHILD_PID=$!
   else
     declare -a cmd_args=("$RESOLVED_JAVA_BIN" "${JVM_FLAGS[@]}" "-jar" "$DETECTED_SERVER_ENTRY")
     if ! is_proxy_server_type "$DETECTED_SERVER_TYPE" && [[ "$DETECTED_SERVER_TYPE" != "powernukkitx" ]]; then
       cmd_args+=("nogui")
     fi
-    "${cmd_args[@]}" > >(tee -a "$SERVER_LOG") 2>&1 &
+    "${cmd_args[@]}" <&3 3<&- > >(tee -a "$SERVER_LOG") 2>&1 &
     CHILD_PID=$!
   fi
 
